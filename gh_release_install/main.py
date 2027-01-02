@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 import sys
-from os import environ
-from pathlib import Path
+from os import environ, walk
+from pathlib import Path, PureWindowsPath
 from shutil import chown, move, unpack_archive
 from tempfile import TemporaryDirectory
 
@@ -22,9 +22,112 @@ from .unpack import register_unpack_formats
 __all__ = ["GhReleaseInstall"]
 
 LATEST = "latest"
+GLOB_CHARS = "*?["
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+
+def _is_glob_pattern(pattern: str) -> bool:
+    return any(char in pattern for char in GLOB_CHARS)
+
+
+def _normalize_extract_pattern(raw: str) -> str:
+    pattern = raw.replace("\\", "/")
+    while pattern.startswith("./"):
+        pattern = pattern[2:]
+    pattern = pattern.rstrip("/")
+    if (
+        not pattern
+        or pattern == "."
+        or pattern.startswith("/")
+        or PureWindowsPath(pattern).drive
+        or ".." in pattern.split("/")
+    ):
+        logger.error("Invalid extract pattern '%s'", raw)
+        sys.exit(1)
+    return pattern
+
+
+def _ensure_safe_extract_path(path: Path, extract_root: Path) -> None:
+    if path.is_symlink():
+        logger.error("Refusing to extract symlink '%s'", path)
+        sys.exit(1)
+    if not path.resolve().is_relative_to(extract_root):
+        logger.error("Extracted path '%s' escapes archive root", path)
+        sys.exit(1)
+
+
+def _expand_directory_files(directory: Path, extract_root: Path) -> list[Path]:
+    files: list[Path] = []
+    for current, dirnames, filenames in walk(directory, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        current_path = Path(current)
+        _ensure_safe_extract_path(current_path, extract_root)
+        for dirname in dirnames:
+            _ensure_safe_extract_path(current_path / dirname, extract_root)
+        for filename in filenames:
+            file_path = current_path / filename
+            _ensure_safe_extract_path(file_path, extract_root)
+            files.append(file_path)
+    return files
+
+
+def _match_pattern(extract_dir: Path, raw: str) -> list[Path]:
+    pattern = _normalize_extract_pattern(raw)
+    if not _is_glob_pattern(pattern):
+        candidate = extract_dir.joinpath(*pattern.split("/"))
+        if not candidate.exists() and not candidate.is_symlink():
+            logger.error("Asset '%s' not found in archive", raw)
+            sys.exit(1)
+        return [candidate]
+
+    try:
+        matches = list(extract_dir.glob(pattern))
+    except (ValueError, NotImplementedError) as exc:
+        logger.error("Invalid extract pattern '%s': %s", raw, exc)
+        sys.exit(1)
+
+    filtered = sorted(
+        (match for match in matches if match.relative_to(extract_dir) != Path(".")),
+        key=lambda path: path.relative_to(extract_dir).as_posix(),
+    )
+    if not filtered:
+        logger.error("Asset '%s' not found in archive", raw)
+        sys.exit(1)
+    return filtered
+
+
+def _validate_target_paths(dest_dir: Path, targets: list[Path]) -> None:
+    if dest_dir.exists() and not dest_dir.is_dir():
+        logger.error("Destination '%s' exists and is not a directory", dest_dir)
+        sys.exit(1)
+
+    dest_root = dest_dir.resolve()
+    for target in targets:
+        if not target.resolve().is_relative_to(dest_root):
+            logger.error(
+                "Target path '%s' escapes destination directory '%s'",
+                target,
+                dest_dir,
+            )
+            sys.exit(1)
+        if target.exists() and target.is_dir():
+            logger.error(
+                "Cannot overwrite existing directory '%s' with file",
+                target,
+            )
+            sys.exit(1)
+        current = target.parent
+        while current not in (dest_dir, current.parent):
+            if current.exists() and not current.is_dir():
+                logger.error(
+                    "Cannot create directory '%s': existing non-directory path",
+                    current,
+                )
+                sys.exit(1)
+            current = current.parent
 
 
 # pylint: disable=too-few-public-methods
@@ -58,7 +161,7 @@ class GhReleaseInstall:
         repository: str,
         asset: str,
         destination: str | Path,
-        extract: str | None = None,
+        extract: str | list[str] | None = None,
         version: str = LATEST,
         version_file: str | None = None,
         checksum: str | None = None,
@@ -69,7 +172,7 @@ class GhReleaseInstall:
         self._repository = repository
         self._asset = asset
         self._destination = str(destination)
-        self._extract = extract
+        self._extract: str | list[str] | None = extract
         self._version = version
         self._version_file = version_file
 
@@ -107,16 +210,45 @@ class GhReleaseInstall:
     def destination(self) -> Path:
         destination = Path(self._resolve_path(self._destination))
 
+        if self._is_batch_extract():
+            return destination
+
         if destination.is_dir():
             return destination / self.asset
 
         return destination
 
     @property
-    def extract(self) -> str | None:
+    def extract(self) -> str | list[str] | None:
         if self._extract is None:
             return None
-        return self._resolve_path(self._extract)
+        if isinstance(self._extract, str):
+            return self._resolve_path(self._extract)
+        return [self._resolve_path(pattern) for pattern in self._extract]
+
+    def _raw_extract_patterns(self) -> list[str]:
+        if self._extract is None:
+            return []
+        if isinstance(self._extract, str):
+            return [self._extract]
+        return list(self._extract)
+
+    @property
+    def extract_patterns(self) -> list[str]:
+        return [self._resolve_path(pattern) for pattern in self._raw_extract_patterns()]
+
+    def _is_batch_extract(self) -> bool:
+        patterns = self._raw_extract_patterns()
+        return len(patterns) > 1 or any(
+            _is_glob_pattern(pattern) for pattern in patterns
+        )
+
+    def _destination_exists(self) -> bool:
+        if not self._raw_extract_patterns():
+            return self.destination.is_file()
+        if self._is_batch_extract():
+            return self.destination.is_dir()
+        return self.destination.exists()
 
     @property
     def version_file(self) -> Path | None:
@@ -206,18 +338,85 @@ class GhReleaseInstall:
 
     def _extract_release_asset(self, tmp_dir: Path, asset_file: Path) -> Path:
         """
-        Extract downloaded release archive.
+        Extract downloaded release archive into an isolated directory.
         """
-        unpack_archive(asset_file, tmp_dir)
-        assert self.extract is not None
-        return tmp_dir / self.extract
+        extract_dir = tmp_dir / "extracted"
+        extract_dir.mkdir()
+        unpack_archive(asset_file, extract_dir)
+        return extract_dir
+
+    def _install_single_file(self, src: Path, dst: Path) -> None:
+        if dst.is_file():
+            dst.unlink()
+
+        move(str(src), str(dst))
+
+        if self._mode is not None:
+            dst.chmod(int(self._mode, 8))
+        else:
+            dst.chmod(0o755)
+
+        if self._owner is not None and sys.platform != "win32":
+            chown(dst, self._owner, self._group or self._owner)
+
+        logger.info("Installed file to '%s'", dst)
+
+    def _install_extracted_files(
+        self, dest_dir: Path, mapping: dict[Path, Path]
+    ) -> None:
+        _validate_target_paths(dest_dir, list(mapping.keys()))
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for target, src in mapping.items():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._install_single_file(src, target)
+
+    def _collect_batch_mapping(
+        self, extract_dir: Path, dest_dir: Path
+    ) -> dict[Path, Path]:
+        extract_root = extract_dir.resolve()
+        all_matches: list[Path] = []
+        for raw in self.extract_patterns:
+            all_matches.extend(_match_pattern(extract_dir, raw))
+
+        mapping: dict[Path, Path] = {}
+        for match in all_matches:
+            _ensure_safe_extract_path(match, extract_root)
+            if match.is_dir():
+                for file_path in _expand_directory_files(match, extract_root):
+                    target = dest_dir / file_path.relative_to(extract_dir)
+                    mapping.setdefault(target, file_path)
+            else:
+                target = dest_dir / match.relative_to(extract_dir)
+                mapping.setdefault(target, match)
+        return mapping
+
+    def _install_from_archive(self, extract_dir: Path) -> None:
+        if self._is_batch_extract():
+            mapping = self._collect_batch_mapping(extract_dir, self.destination)
+            self._install_extracted_files(self.destination, mapping)
+            return
+
+        extract_root = extract_dir.resolve()
+        matched = _match_pattern(extract_dir, self.extract_patterns[0])[0]
+        _ensure_safe_extract_path(matched, extract_root)
+
+        if matched.is_dir():
+            files = _expand_directory_files(matched, extract_root)
+            mapping = {
+                self.destination / file_path.relative_to(matched): file_path
+                for file_path in files
+            }
+            self._install_extracted_files(self.destination, mapping)
+            return
+
+        self._install_single_file(matched, self.destination)
 
     def run(self):
         self._get_target_version()
         self._get_local_version()
 
         if self._local is not None:
-            if not self.destination.is_file():
+            if not self._destination_exists():
                 logger.warning(
                     "Local version is referring to an inexistent asset '%s'",
                     self.destination,
@@ -226,8 +425,8 @@ class GhReleaseInstall:
                 logger.info("Target version is already installed")
                 sys.exit(0)
 
-        with TemporaryDirectory(prefix="gh-release-installer") as tmp_dir:
-            tmp_dir = Path(tmp_dir)
+        with TemporaryDirectory(prefix="gh-release-installer") as tmp_dir_name:
+            tmp_dir = Path(tmp_dir_name)
             asset_file = self._download_release_asset(tmp_dir)
 
             if self.checksum is not None:
@@ -236,31 +435,12 @@ class GhReleaseInstall:
                     sys.exit(1)
                 logger.info("Checksum verification succeeded")
 
-            if self.extract is not None:
-                asset_file = self._extract_release_asset(tmp_dir, asset_file)
-                logger.info("Extracted archive to '%s'", asset_file)
-
-                if not asset_file.exists():
-                    logger.error(
-                        "Asset '%s' not found in archive",
-                        asset_file.relative_to(tmp_dir),
-                    )
-                    sys.exit(1)
-
-            if self.destination.is_file():
-                self.destination.unlink()
-
-            move(asset_file, self.destination)
-
-            if self._mode is not None:
-                self.destination.chmod(int(self._mode, 8))
+            if self.extract_patterns:
+                extract_dir = self._extract_release_asset(tmp_dir, asset_file)
+                logger.info("Extracted archive to '%s'", extract_dir)
+                self._install_from_archive(extract_dir)
             else:
-                self.destination.chmod(0o755)
-
-            if self._owner is not None:
-                chown(self.destination, self._owner, self._group or self._owner)
-
-            logger.info("Installed file to '%s'", self.destination)
+                self._install_single_file(asset_file, self.destination)
 
         # Save to local tag/version file
         if self.version_file is not None:

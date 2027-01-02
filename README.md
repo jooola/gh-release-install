@@ -36,7 +36,8 @@ gh-release-install \
 Features:
 
 - Download releases from Github.
-- Extract zip or tarball on the fly.
+- Extract single files, glob patterns, or multiple paths from zip or tarball
+  archives on the fly.
 - Pin to a desired version or get the `latest` version.
 - Keep track of the local tools version using a version file.
 
@@ -59,9 +60,10 @@ gh-release-install --help
 ## Usage
 
 ```sh
-usage: gh-release-install [-h] [--extract <filename>] [--version <version>]
+usage: gh-release-install [-h] [--extract <pattern>] [--version <version>]
                           [--version-file <filename>]
-                          [--checksum <hash>:<digest|asset>] [-v] [-q]
+                          [--checksum <hash>:<digest|asset>] [--owner <owner>]
+                          [--group <group>] [--mode <mode>] [-v] [-q]
                           REPOSITORY ASSET DESTINATION
 
 Install GitHub release file on your system.
@@ -75,12 +77,16 @@ positional arguments:
                         that directory. May contain variables such as
                         '{version}' or '{tag}'.
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
-  --extract <filename>  Extract the <filename> from the release asset archive
-                        and install the extracted file instead. May contain
-                        variables such as '{version}' or '{tag}'. (default:
-                        None)
+  --extract <pattern>   Extract files matching <pattern> from the release asset
+                        archive and install them instead. Supports glob patterns
+                        (e.g. '*', 'dir/*') and may be specified multiple times.
+                        When using glob patterns or multiple --extract flags,
+                        files are installed into the DESTINATION directory
+                        preserving their archive paths. Quote patterns in the
+                        shell to prevent local expansion. May contain variables
+                        such as '{version}' or '{tag}'. (default: None)
   --version <version>   Desired release version to install. When using 'latest'
                         the installer will guess the latest version from the
                         Github API. (default: latest)
@@ -94,6 +100,12 @@ optional arguments:
                         sha512. <digest|asset> can either be the expected
                         checksum, or the filename of an checksum file in the
                         release assets. (default: None)
+  --owner <owner>       Owner of the DESTINATION file. Ignored when not set.
+                        (default: None)
+  --group <group>       Group of the DESTINATION file. Defaults to <owner>.
+                        (default: None)
+  --mode <mode>         Permissions of the DESTINATION file. Defaults to 755.
+                        (default: None)
   -v, --verbose         Increase the verbosity. (default: 0)
   -q, --quiet           Disable logging. (default: None)
 
@@ -116,4 +128,15 @@ examples:
         --version-file '{destination}.version' \
         --checksum 'sha256:sha256sums.txt'
 
+    gh-release-install 'prometheus/prometheus' \
+        'prometheus-{version}.linux-amd64.tar.gz' \
+        --extract 'prometheus-{version}.linux-amd64/prometheus' \
+        --extract 'prometheus-{version}.linux-amd64/promtool' \
+        '/opt/prometheus'
+
+    # Quote glob patterns so the shell does not expand them locally
+    gh-release-install 'prometheus/prometheus' \
+        'prometheus-{version}.linux-amd64.tar.gz' \
+        --extract '*' \
+        '/opt/prometheus'
 ```
