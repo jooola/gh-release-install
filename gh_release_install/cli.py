@@ -37,10 +37,15 @@ parser.add_argument(
 )
 parser.add_argument(
     "--extract",
-    metavar="<filename>",
-    help="""Extract the <filename> from the release asset archive and install the
-            extracted file instead. May contain variables such as '{version}' or
-            '{tag}'.""",
+    action="append",
+    default=None,
+    metavar="<pattern>",
+    help="""Extract files matching <pattern> from the release asset archive and
+            install them instead. Supports glob patterns (e.g. '*', 'dir/*') and may
+            be specified multiple times. When using glob patterns or multiple
+            --extract flags, files are installed into the DESTINATION directory
+            preserving their archive paths. Quote patterns in the shell to prevent
+            local expansion. May contain variables such as '{version}' or '{tag}'.""",
 )
 parser.add_argument(
     "destination",
@@ -119,6 +124,18 @@ examples:
         '/usr/local/bin/prometheus' \\
         --version-file '{destination}.version' \\
         --checksum 'sha256:sha256sums.txt'
+
+    gh-release-install 'prometheus/prometheus' \\
+        'prometheus-{version}.linux-amd64.tar.gz' \\
+        --extract 'prometheus-{version}.linux-amd64/prometheus' \\
+        --extract 'prometheus-{version}.linux-amd64/promtool' \\
+        '/opt/prometheus'
+
+    # Quote glob patterns so the shell does not expand them locally
+    gh-release-install 'prometheus/prometheus' \\
+        'prometheus-{version}.linux-amd64.tar.gz' \\
+        --extract '*' \\
+        '/opt/prometheus'
 """
 
 
